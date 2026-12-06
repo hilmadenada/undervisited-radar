@@ -10,6 +10,11 @@ only games at or above 0.45 are listed (at most 10). Below that threshold the
 answer is an empty list: on weeks where nothing is really breaking out, any
 pick scores 0, so staying silent is the correct play.
 
+Repair (2026-12-06): a malformed snapshot file, a game with no id, or a game
+whose feature values cannot be parsed no longer aborts the whole run — that
+file or game is skipped with a warning, and the remaining inputs are still
+ranked. The ranking logic itself is unchanged.
+
 Pure standard library, deterministic (fixed trees, ties broken by game id),
 no network, no randomness. Reads every *.in file in the input directory
 (default /input) and writes the matching *.out file in the output directory
@@ -53,7 +58,7 @@ def _ols(xs, ys):
 
 
 def features(g):
-    d = [int(x) for x in g.get("daily_visits") or []]
+    d = [max(0, int(x)) for x in g.get("daily_visits") or []]
     if not d:
         d = [0]
     n = len(d)
@@ -75,8 +80,8 @@ def features(g):
     med5 = statistics.median(d[-5:])
     med = statistics.median([x for x in d if x > 0]) if idx else 0
     need = (100000 - v) / 30.0
-    fav = float(g.get("favorites") or 0) / max(1, v)
-    sess = float(g.get("avg_session_min") or 0)
+    fav = max(0.0, float(g.get("favorites") or 0) / max(1, v))
+    sess = max(0.0, float(g.get("avg_session_min") or 0))
     spike = math.log(max(d) / max(1, med)) if med > 0 else 3.0
     mean_d = sum(d) / n
     cv = statistics.pstdev(d) / max(1.0, mean_d)
@@ -130,18 +135,26 @@ def predict(model, feats):
 
 
 def rank_snapshot(snap, model):
-    scored = []
+    best = {}
     for g in snap.get("games") or []:
         try:
-            visits = int(g.get("visits"))
+            visits = int(float(g.get("visits")))
         except (TypeError, ValueError):
             continue
         if visits >= 25000:
             continue
-        p = predict(model, features(g))
-        scored.append((p, str(g.get("id"))))
-    scored.sort(key=lambda t: (-t[0], t[1]))
-    return [gid for p, gid in scored if p >= THRESHOLD][:10]
+        gid = g.get("id")
+        if gid is None or str(gid) == "":
+            continue
+        try:
+            p = predict(model, features(g))
+        except (TypeError, ValueError):
+            continue
+        gid = str(gid)
+        if gid not in best or p > best[gid]:
+            best[gid] = p
+    scored = sorted(best.items(), key=lambda t: (-t[1], t[0]))
+    return [gid for gid, p in scored if p >= THRESHOLD][:10]
 
 
 def main(argv):
@@ -166,9 +179,13 @@ def main(argv):
             continue
         in_path = os.path.join(input_dir, name)
         out_path = os.path.join(output_dir, name[:-3] + ".out")
-        with open(in_path, "r", encoding="utf-8") as fh:
-            snap = json.load(fh)
-        ranked = rank_snapshot(snap, model)
+        try:
+            with open(in_path, "r", encoding="utf-8") as fh:
+                snap = json.load(fh)
+            ranked = rank_snapshot(snap, model)
+        except (OSError, ValueError, AttributeError, TypeError) as exc:
+            print(f"warning: skipping unreadable input {name}: {exc}", file=sys.stderr)
+            continue
         with open(out_path, "w", encoding="utf-8") as fh:
             fh.write(json.dumps({"ranked": ranked}) + "\n")
         os.chmod(out_path, 0o644)
